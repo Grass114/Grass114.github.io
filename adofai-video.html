@@ -243,7 +243,7 @@
     </div>
 
     <div class="playlist-panel">
-      <div class="panel-header">Adofai 歌单 · ↑/↓ 切歌</div>
+      <div class="panel-header">Adofai 歌单 · ↑/↓ 或翻页笔切歌</div>
       <div class="track-list" id="trackList"></div>
     </div>
   </div>
@@ -251,6 +251,11 @@
 <script>
   // 禁用右键菜单
   window.addEventListener("contextmenu", (e) => e.preventDefault());
+
+  // 尝试申请持久化存储，防止浏览器轻易回收缓存
+  if (navigator.storage && navigator.storage.persist) {
+    navigator.storage.persist().catch(() => {});
+  }
 
   const folder = "adofai-video/";
   const videoFiles = [
@@ -260,6 +265,9 @@
     "HELLO (BPM) SUPERMIX (zsry Remix).mp4",
     "zsry - Jipper EX.mp4"
   ];
+
+  // 视频内容更新后可改版本号让旧缓存失效
+  const CACHE_NAME = "adofai-video-cache-v1";
 
   const video = document.getElementById("stageVideo");
   const loadFill = document.getElementById("loadFill");
@@ -271,11 +279,18 @@
   let currentIndex = 1;       // 默认显示第 2 首预览帧
   let loadToken = 0;
   let isPreviewing = true;
+  let abortCtrl = null;
+  let currentBlobUrl = null;
 
   const cachedTimes = {};
+  const canCache = typeof caches !== "undefined";
 
   function getTitle(file) {
     return file.replace(/\.mp4$/i, "").replace(/_/g, " ");
+  }
+
+  function getFileUrl(file) {
+    return new URL(encodeURI(folder + file), location.href).href;
   }
 
   function buildList() {
@@ -336,41 +351,69 @@
     }
   }
 
-  function updateLoadProgress() {
-    const dur = video.duration;
-    if (!isFinite(dur) || dur <= 0) {
-      setLoadProgress(0);
-      return;
+  function revokeCurrentBlob() {
+    if (currentBlobUrl) {
+      URL.revokeObjectURL(currentBlobUrl);
+      currentBlobUrl = null;
     }
-    let end = 0;
-    try {
-      for (let i = 0; i < video.buffered.length; i++) {
-        end = Math.max(end, video.buffered.end(i));
-      }
-    } catch (e) {}
-    const pct = Math.min(100, (end / dur) * 100);
-    setLoadProgress(pct, pct >= 99.5);
   }
 
-  function loadSource(index, autoPlay) {
-    currentIndex = index;
-    updateActiveRow();
+  function abortCurrentFetch() {
+    if (abortCtrl) {
+      abortCtrl.abort();
+      abortCtrl = null;
+    }
+  }
 
-    const file = videoFiles[index];
-    const src = encodeURI(folder + file);
-    const token = ++loadToken;
+  function applyBlobSource(blob, index, autoPlay, token) {
+    if (token !== loadToken) return;
 
-    setPlayProgress(0);
-    setLoadProgress(0);
+    revokeCurrentBlob();
+    currentBlobUrl = URL.createObjectURL(blob);
 
     video.pause();
-    video.preload = "auto";
-    video.src = src;
+    video.src = currentBlobUrl;
     video.load();
 
     isPreviewing = !autoPlay;
+    setLoadProgress(100, true);
 
     if (autoPlay) {
+      video.currentTime = 0;
+      video.play().catch(() => {});
+      return;
+    }
+
+    const onMeta = () => {
+      if (token !== loadToken) return;
+      const dur = video.duration;
+      let target;
+      if (cachedTimes[index] != null) {
+        target = cachedTimes[index];
+      } else {
+        const ratio = 0.15 + Math.random() * 0.7;
+        target = (isFinite(dur) && dur > 2) ? dur * ratio : 0;
+        cachedTimes[index] = target;
+      }
+      try { video.currentTime = target; } catch (e) {}
+      updatePlayProgress();
+    };
+    video.addEventListener("loadedmetadata", onMeta, { once: true });
+  }
+
+  function applyNetworkSource(url, index, autoPlay, token) {
+    if (token !== loadToken) return;
+
+    revokeCurrentBlob();
+    video.pause();
+    video.src = url;
+    video.load();
+
+    isPreviewing = !autoPlay;
+    setLoadProgress(0);
+
+    if (autoPlay) {
+      video.currentTime = 0;
       video.play().catch(() => {});
     } else {
       const onMeta = () => {
@@ -385,9 +428,93 @@
           cachedTimes[index] = target;
         }
         try { video.currentTime = target; } catch (e) {}
-        updateLoadProgress();
+        updatePlayProgress();
       };
       video.addEventListener("loadedmetadata", onMeta, { once: true });
+    }
+  }
+
+  async function loadSource(index, autoPlay) {
+    const token = ++loadToken;
+    currentIndex = index;
+    updateActiveRow();
+
+    abortCurrentFetch();
+    setPlayProgress(0);
+    setLoadProgress(0);
+
+    const url = getFileUrl(videoFiles[index]);
+
+    // 1. 先查本地 Cache Storage
+    if (canCache) {
+      try {
+        const cache = await caches.open(CACHE_NAME);
+        const cached = await cache.match(url);
+        if (cached) {
+          const blob = await cached.blob();
+          if (token !== loadToken) return;
+          applyBlobSource(blob, index, autoPlay, token);
+          return;
+        }
+      } catch (e) {}
+    }
+
+    if (token !== loadToken) return;
+
+    // 2. 本地没有：从仓库完整获取并写入缓存
+    if (!canCache || !window.fetch) {
+      applyNetworkSource(url, index, autoPlay, token);
+      return;
+    }
+
+    abortCtrl = new AbortController();
+    const signal = abortCtrl.signal;
+
+    try {
+      const res = await fetch(url, { cache: "no-store", signal });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+
+      const total = Number(res.headers.get("Content-Length")) || 0;
+      const reader = res.body.getReader();
+      const chunks = [];
+      let received = 0;
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (token !== loadToken) throw new DOMException("aborted", "AbortError");
+        chunks.push(value);
+        received += value.length;
+        if (total > 0) {
+          setLoadProgress((received / total) * 100);
+        } else {
+          setLoadProgress(Math.min(95, received / (30 * 1024 * 1024) * 100));
+        }
+      }
+
+      if (token !== loadToken) return;
+
+      const blob = new Blob(chunks, { type: "video/mp4" });
+      setLoadProgress(100, true);
+
+      // 3. 完整下载后才写入本地缓存
+      try {
+        const cache = await caches.open(CACHE_NAME);
+        const headers = new Headers();
+        headers.set("Content-Type", "video/mp4");
+        headers.set("Content-Length", String(blob.size));
+        await cache.put(url, new Response(blob, {
+          status: 200,
+          statusText: "OK",
+          headers
+        }));
+      } catch (e) {}
+
+      applyBlobSource(blob, index, autoPlay, token);
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      if (token !== loadToken) return;
+      applyNetworkSource(url, index, autoPlay, token);
     }
   }
 
@@ -413,27 +540,51 @@
     }
   }
 
+  // 键盘 / 翻页笔支持
+  const prevKeys = new Set([
+    "ArrowUp", "PageUp", "Prior", "ArrowLeft", "MediaTrackPrevious"
+  ]);
+  const nextKeys = new Set([
+    "ArrowDown", "PageDown", "Next", "ArrowRight", "MediaTrackNext"
+  ]);
+
   window.addEventListener("keydown", (e) => {
-    if (e.key === "ArrowUp") {
+    if (e.repeat) return;
+    const k = e.key;
+    const code = e.keyCode || e.which;
+    const isPrev = prevKeys.has(k) || code === 33 || code === 37 || code === 38;
+    const isNext = nextKeys.has(k) || code === 34 || code === 39 || code === 40;
+
+    if (isPrev) {
       e.preventDefault();
       playAdjacent(-1);
-    } else if (e.key === "ArrowDown") {
+    } else if (isNext) {
       e.preventDefault();
       playAdjacent(1);
     }
   });
 
   video.addEventListener("timeupdate", updatePlayProgress);
-  video.addEventListener("progress", updateLoadProgress);
-  video.addEventListener("loadeddata", updateLoadProgress);
-  video.addEventListener("canplay", updateLoadProgress);
-  video.addEventListener("canplaythrough", () => {
-    setLoadProgress(100, true);
+  video.addEventListener("seeking", () => {
+    setLoadProgress(0);
   });
-  video.addEventListener("seeking", updateLoadProgress);
   video.addEventListener("seeked", () => {
     updatePlayProgress();
-    updateLoadProgress();
+  });
+  video.addEventListener("progress", () => {
+    if (currentBlobUrl) return;
+    const dur = video.duration;
+    if (!isFinite(dur) || dur <= 0) return;
+    let end = 0;
+    try {
+      for (let i = 0; i < video.buffered.length; i++) {
+        end = Math.max(end, video.buffered.end(i));
+      }
+    } catch (e) {}
+    setLoadProgress(Math.min(100, (end / dur) * 100));
+  });
+  video.addEventListener("canplaythrough", () => {
+    if (!currentBlobUrl) setLoadProgress(100, true);
   });
   video.addEventListener("play", () => {
     isPreviewing = false;
@@ -441,6 +592,11 @@
   video.addEventListener("ended", () => {
     isPreviewing = false;
     setPlayProgress(100);
+  });
+
+  window.addEventListener("beforeunload", () => {
+    abortCurrentFetch();
+    revokeCurrentBlob();
   });
 
   buildList();
